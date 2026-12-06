@@ -1,0 +1,349 @@
+vibrategamesir() {
+  local DEV=$(grep -E "Name|Handlers" /proc/bus/input/devices | grep -A1 -i "X-Box 360" | grep -oE "event[0-9]+" | head -n 1)
+  [ -z "$DEV" ] && echo "GameSir T4 Pro not found." && return 1
+
+  sudo python3 - "$DEV" "$@" << 'EOF'
+import sys, time, signal, random, math, difflib, re, evdev
+from evdev import ecodes, ff
+
+signal.signal(signal.SIGTSTP, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt))
+dev_path, raw_args = f"/dev/input/{sys.argv[1]}", sys.argv[2:]
+
+mode, mode_explicit, custom_pool, per_mode_cfg = "stable", False, [], {}
+lo = hi = raw_lo = raw_hi = cycle_override = rough_chance = None
+ranges, timings, custom_steps, custom_tick = [], [], [], None
+
+aliases = {
+    "stable": "stable", "stab": "stable", "wave": "wave",
+    "random": "random", "rand": "random", "heartbeat": "heartbeat", "hb": "heartbeat",
+    "escalation": "escalation", "esca": "escalation", "tremor": "tremor", "trem": "tremor",
+    "custom": "custom", "cust": "custom", "surprise": "surprise", "surp": "surprise",
+}
+
+def resolve_mode(tok):
+    t = tok.lower().strip()
+    if t == "drift": return "drift"
+    if t in aliases: return aliases[t]
+    for a, c in aliases.items():
+        if len(t) >= 2 and (a.startswith(t) or t.startswith(a)): return c
+    m = difflib.get_close_matches(t, aliases.keys(), n=1, cutoff=0.7)
+    return aliases[m[0]] if m else None
+
+def parse_rng(tok, cap=100.0):
+    if "-" in tok:
+        a, b = [float(x) for x in tok.split("-", 1)]
+        r1, r2 = max(0.0, min(cap, a)), max(0.0, min(cap, b))
+        return min(r1, r2), max(r1, r2), r1, r2
+    v = max(0.0, min(cap, float(tok)))
+    return v, v, v, v
+
+def parse_chance(tok):
+    t = tok.lower().strip()
+    if t.endswith(".r"): return max(0.0, min(100.0, float(t[:-2])))
+    if t.endswith(".s"): return max(0.0, min(100.0, 100.0 - float(t[:-2])))
+    return None
+
+def parse_brace(tok):
+    inner = tok.strip()[1:-1].strip()
+    tick = None
+    if ":" in inner:
+        inner, tk_str = inner.rsplit(":", 1)
+        if tk_str.strip():
+            v = float(tk_str.strip())
+            if v > 0: tick = v
+    steps = [max(0.0, min(100.0, float(x.strip()))) for x in re.split(r"[,\s]+", inner) if x.strip()]
+    return steps, tick
+
+def split_top_colon(s):
+    parts, cur, depth = [], [], 0
+    for ch in s:
+        if ch == "{": depth += 1
+        elif ch == "}": depth = max(0, depth - 1)
+        if ch == ":" and depth == 0:
+            parts.append("".join(cur)); cur = []
+        else: cur.append(ch)
+    parts.append("".join(cur))
+    return parts
+
+def safe_pos(val, default):
+    return val if (val is not None and val > 0.0) else default
+
+merged, buf, depth_b, depth_c = [], [], 0, 0
+for tok in raw_args:
+    depth_b += tok.count("[") - tok.count("]")
+    depth_c += tok.count("{") - tok.count("}")
+    buf.append(tok)
+    if depth_b <= 0 and depth_c <= 0:
+        merged.append(" ".join(buf))
+        buf, depth_b, depth_c = [], 0, 0
+if buf: merged.append(" ".join(buf))
+
+for arg in merged:
+    low = arg.lower()
+    if arg.startswith("[") and arg.endswith("]"):
+        for item in [x.strip() for x in re.split(r",(?![^{]*\})", arg[1:-1]) if x.strip()]:
+            parts = split_top_colon(item)
+            m = resolve_mode(parts[0])
+            if not m or m == "surprise": print(f"Unknown mode: {item}"); sys.exit(1)
+            if m not in custom_pool: custom_pool.append(m)
+            m_rngs, m_tim, m_steps, m_rc = [], [], [], None
+            for ex in parts[1:]:
+                ex = ex.strip()
+                if not ex: continue
+                ch = parse_chance(ex)
+                if ch is not None: m_rc = ch
+                elif ex.startswith("{") and ex.endswith("}"):
+                    m_steps, b_tk = parse_brace(ex)
+                    if b_tk is not None: m_tim.append(b_tk)
+                elif "-" in ex: m_rngs.append(parse_rng(ex, 1e6))
+                else: m_tim.append(max(0.0, float(ex)))
+            per_mode_cfg[m] = (m_rngs, m_tim, m_steps, m_rc)
+        if custom_pool: mode, mode_explicit = "surprise", True
+        continue
+    if arg.startswith("{") and arg.endswith("}"):
+        custom_steps, custom_tick = parse_brace(arg)
+        if not mode_explicit: mode = "custom"
+        continue
+    ch = parse_chance(arg)
+    if ch is not None:
+        rough_chance = ch; continue
+    if low.startswith(("c=", "cyc=", "cycle=")):
+        v = float(arg.split("=", 1)[1])
+        cycle_override = v if v > 0 else None
+        continue
+    res = resolve_mode(arg)
+    if res: mode, mode_explicit = res, True
+    elif "-" in arg:
+        r = parse_rng(arg, 1e6)
+        ranges.append(r)
+        if lo is None: lo, hi, raw_lo, raw_hi = parse_rng(arg, 100.0)
+        if not mode_explicit: mode = "random"
+    else:
+        val = float(arg)
+        if lo is None and not ranges and mode not in ("custom", "drift"):
+            r = parse_rng(arg, 100.0)
+            ranges.append(r); lo, hi, raw_lo, raw_hi = r
+        else: timings.append(max(0.0, val))
+d = evdev.InputDevice(dev_path)
+d.write(ecodes.EV_FF, ecodes.FF_GAIN, 0xFFFF)
+e = ff.Effect(ecodes.FF_RUMBLE, -1, 0, ff.Trigger(0,0), ff.Replay(0,0),
+              ff.EffectType(ff_rumble_effect=ff.Rumble(strong_magnitude=0xFFFF, weak_magnitude=0xFFFF)))
+eid = d.upload_effect(e)
+
+def pwm_step(pct, dur):
+    end = time.monotonic() + max(0.0, dur)
+    while time.monotonic() < end:
+        rem = end - time.monotonic()
+        if rem <= 0: break
+        if pct >= 100.0: d.write(ecodes.EV_FF, eid, 1); time.sleep(min(0.05, rem))
+        elif pct <= 0.0: d.write(ecodes.EV_FF, eid, 0); time.sleep(min(0.05, rem))
+        else:
+            c = min(0.05, rem); on = c * (pct / 100.0); off = c - on
+            if on > 0: d.write(ecodes.EV_FF, eid, 1); time.sleep(on)
+            if off > 0: d.write(ecodes.EV_FF, eid, 0); time.sleep(off)
+
+def describe_mode(m, u_rngs, u_tim, u_steps=None, u_rc=None):
+    r0 = u_rngs[0] if len(u_rngs) >= 1 else None
+    is_def = True
+    if m == "stable":
+        v = min(100.0, r0[1]) if r0 else 100.0
+        is_def = (r0 is None and not u_tim)
+        s = f"Power: {v:g}% | Continuous"
+    elif m == "wave":
+        w_lo, w_hi = (min(100.0, r0[0]), min(100.0, r0[1])) if r0 else (0.0, 100.0)
+        tc = safe_pos(u_tim[0] if u_tim else None, 10.0)
+        is_def = (r0 is None and (not u_tim or u_tim[0] <= 0))
+        s = f"Range: {w_lo:g}-{w_hi:g}% | Cycle: {tc:g}s"
+    elif m == "random":
+        r_lo, r_hi = (min(100.0, r0[0]), min(100.0, r0[1])) if r0 else (80.0, 100.0)
+        ts = safe_pos(u_tim[0] if u_tim else None, 2.0)
+        is_def = (r0 is None and (not u_tim or u_tim[0] <= 0))
+        s = f"Range: {r_lo:g}-{r_hi:g}% | Switch: {ts:g}s"
+    elif m == "heartbeat":
+        h_lo, h_hi = (min(100.0, r0[0]), min(100.0, r0[1])) if r0 else (80.0, 100.0)
+        tp = safe_pos(u_tim[0] if u_tim else None, 2.0)
+        is_def = (r0 is None and (not u_tim or u_tim[0] <= 0))
+        s = f"Range: {h_lo:g}-{h_hi:g}% | Pause: {tp:g}s"
+    elif m == "escalation":
+        e_lo, e_hi = (min(100.0, r0[2]), min(100.0, r0[3])) if r0 else (0.0, 100.0)
+        rt = safe_pos(u_tim[0] if len(u_tim) >= 1 else None, 5.0)
+        ht = safe_pos(u_tim[1] if len(u_tim) >= 2 else (u_tim[0] if len(u_tim) == 1 else None), 5.0)
+        is_def = (r0 is None and (not u_tim or all(x <= 0 for x in u_tim)))
+        s = f"Range: {e_lo:g}->{e_hi:g}% | Ramp: {rt:g}s | Hold: {ht:g}s"
+    elif m == "tremor":
+        t_lo, t_hi = (min(100.0, r0[0]), min(100.0, r0[1])) if r0 else (40.0, 100.0)
+        c_lo, c_hi = (u_rngs[1][0], u_rngs[1][1]) if len(u_rngs) >= 2 else (8.0, 12.0)
+        if len(u_rngs) >= 3: s_min, s_max = max(1, int(round(u_rngs[2][0]))), max(1, int(round(u_rngs[2][1])))
+        elif u_tim and u_tim[0] > 0: s_min = s_max = max(1, int(round(u_tim[0])))
+        else: s_min, s_max = 3, 4
+        raw_tk = u_tim[1] if len(u_tim) >= 2 else (u_tim[0] if (len(u_rngs) >= 3 and len(u_tim) >= 1) else None)
+        tk = safe_pos(raw_tk, 0.15)
+        is_def = (len(u_rngs) == 0 and (len(u_tim) == 0 or all(x <= 0 for x in u_tim)))
+        c_str = f"{c_lo:g}-{c_hi:g}%" if c_lo != c_hi else f"{c_lo:g}%"
+        sp_str = f"{s_min}-{s_max}" if s_min != s_max else f"{s_min}"
+        s = f"Range: {t_lo:g}-{t_hi:g}% | Chance: {c_str} | Spike: {sp_str} ticks ({tk:g}s/tick)"
+    elif m == "custom":
+        st = u_steps if u_steps else [40.0, 40.0, 100.0, 40.0]
+        tk = safe_pos(u_tim[0] if u_tim else None, 0.25)
+        is_def = (not u_steps and (not u_tim or u_tim[0] <= 0))
+        s = f"Pattern: {{{','.join(f'{x:g}' for x in st)}:{tk:g}}}"
+    elif m == "drift":
+        d_lo, d_hi = (min(100.0, r0[0]), min(100.0, r0[1])) if r0 else (0.0, 100.0)
+        step_sz = safe_pos(u_tim[0] if len(u_tim) >= 1 else None, 10.0)
+        rc = u_rc if u_rc is not None else 50.0
+        if len(u_rngs) >= 2: h_lo, h_hi = u_rngs[1][0], u_rngs[1][1]
+        elif len(u_tim) >= 2 and u_tim[1] > 0: h_lo = h_hi = u_tim[1]
+        else: h_lo, h_hi = 3.0, 10.0
+        is_def = (len(u_rngs) == 0 and len(u_tim) == 0 and u_rc is None)
+        h_str = f"{h_lo:g}-{h_hi:g}s" if h_lo != h_hi else f"{h_lo:g}s"
+        s = f"Range: {d_lo:g}-{d_hi:g}% | Step: {step_sz:g} | Transfer: {rc:g}% rough / {100.0-rc:g}% soft | Hold: {h_str}"
+    return f"{s} (DEFAULT)" if is_def else s
+
+def run_mode(m, u_rngs, u_tim, max_dur=None, u_steps=None, u_rc=None):
+    try:
+        r0 = u_rngs[0] if len(u_rngs) >= 1 else None
+        u_lo, u_hi = (min(100.0, r0[0]), min(100.0, r0[1])) if r0 else (None, None)
+        u_rlo, u_rhi = (min(100.0, r0[2]), min(100.0, r0[3])) if r0 else (None, None)
+
+        if m == "stable":
+            pwm_step(u_hi if u_hi is not None else 100.0, safe_pos(max_dur, safe_pos(u_tim[0] if u_tim else None, 10.0)))
+        elif m == "wave":
+            w_lo, w_hi = (u_lo, u_hi) if u_lo is not None else (0.0, 100.0)
+            t_cyc = safe_pos(u_tim[0] if u_tim else None, 10.0)
+            dur, st = safe_pos(max_dur, t_cyc), time.monotonic()
+            while (time.monotonic() - st) < dur:
+                el = (time.monotonic() - st) % t_cyc
+                cur = w_lo + (w_hi - w_lo) * 0.5 * (1.0 + math.cos(2.0 * math.pi * (el / t_cyc)))
+                step = min(0.05, dur - (time.monotonic() - st))
+                if step <= 0: break
+                pwm_step(cur, step)
+        elif m == "random":
+            r_lo, r_hi = (u_lo, u_hi) if u_lo is not None else (80.0, 100.0)
+            t_sw = safe_pos(u_tim[0] if u_tim else None, 2.0)
+            end = time.monotonic() + safe_pos(max_dur, 10.0)
+            while time.monotonic() < end:
+                rem = end - time.monotonic()
+                if rem <= 0: break
+                pwm_step(random.uniform(r_lo, r_hi), min(t_sw, rem))
+        elif m == "heartbeat":
+            h_lo, h_hi = (u_lo, u_hi) if u_lo is not None else (80.0, 100.0)
+            tp = safe_pos(u_tim[0] if u_tim else None, 2.0)
+            end = time.monotonic() + safe_pos(max_dur, 0.49 + tp)
+            while time.monotonic() < end:
+                for pct, seg in ((h_lo, 0.15), (0.0, 0.12), (h_hi, 0.22), (0.0, tp)):
+                    rem = end - time.monotonic()
+                    if rem <= 0: break
+                    pwm_step(pct, min(seg, rem))
+        elif m == "escalation":
+            e_lo, e_hi = (u_rlo, u_rhi) if u_rlo is not None else (0.0, 100.0)
+            rt = safe_pos(u_tim[0] if len(u_tim) >= 1 else None, 5.0)
+            ht = safe_pos(u_tim[1] if len(u_tim) >= 2 else (u_tim[0] if len(u_tim) == 1 else None), 5.0)
+            end = time.monotonic() + safe_pos(max_dur, rt + ht)
+            denom = math.exp(4.0) - 1.0
+            while time.monotonic() < end:
+                st = time.monotonic()
+                while time.monotonic() < end and (time.monotonic() - st) < rt:
+                    cur = e_lo + (e_hi - e_lo) * ((math.exp(4.0 * ((time.monotonic() - st) / rt)) - 1.0) / denom)
+                    pwm_step(cur, min(0.05, end - time.monotonic()))
+                if time.monotonic() < end:
+                    pwm_step(e_hi, min(ht, end - time.monotonic()))
+        elif m == "tremor":
+            t_lo, t_hi = (u_lo, u_hi) if u_lo is not None else (40.0, 100.0)
+            c_lo, c_hi = (u_rngs[1][0], u_rngs[1][1]) if len(u_rngs) >= 2 else (8.0, 12.0)
+            if len(u_rngs) >= 3: s_min, s_max = max(1, int(round(u_rngs[2][0]))), max(1, int(round(u_rngs[2][1])))
+            elif u_tim and u_tim[0] > 0: s_min = s_max = max(1, int(round(u_tim[0])))
+            else: s_min, s_max = 3, 4
+            raw_tk = u_tim[1] if len(u_tim) >= 2 else (u_tim[0] if (len(u_rngs) >= 3 and len(u_tim) >= 1) else None)
+            tk = safe_pos(raw_tk, 0.15)
+            end = time.monotonic() + safe_pos(max_dur, 10.0)
+            spike_rem = 0
+            while time.monotonic() < end:
+                rem = end - time.monotonic()
+                if rem <= 0: break
+                if spike_rem > 0:
+                    pwm_step(t_hi, min(tk, rem)); spike_rem -= 1
+                else:
+                    if random.uniform(0.0, 100.0) < random.uniform(c_lo, c_hi):
+                        spike_rem = max(1, random.randint(s_min, s_max)) - 1
+                        pwm_step(t_hi, min(tk, rem))
+                    else:
+                        pwm_step(t_lo, min(tk, rem))
+        elif m == "custom":
+            st = u_steps if u_steps else [40.0, 40.0, 100.0, 40.0]
+            tk = safe_pos(u_tim[0] if u_tim else None, 0.25)
+            end = time.monotonic() + safe_pos(max_dur, tk * len(st))
+            while time.monotonic() < end:
+                for val in st:
+                    rem = end - time.monotonic()
+                    if rem <= 0: break
+                    pwm_step(val, min(tk, rem))
+        elif m == "drift":
+            d_lo, d_hi = (u_lo, u_hi) if u_lo is not None else (0.0, 100.0)
+            step_sz = safe_pos(u_tim[0] if len(u_tim) >= 1 else None, 10.0)
+            rc = u_rc if u_rc is not None else 50.0
+            if len(u_rngs) >= 2: h_lo, h_hi = u_rngs[1][0], u_rngs[1][1]
+            elif len(u_tim) >= 2 and u_tim[1] > 0: h_lo = h_hi = u_tim[1]
+            else: h_lo, h_hi = 3.0, 10.0
+            levels = []
+            v = d_lo
+            while v <= d_hi + 1e-9:
+                levels.append(round(v, 6)); v += step_sz
+            if not levels or levels[-1] < d_hi - 1e-9:
+                levels.append(d_hi)
+            idx = random.randrange(len(levels))
+            end = time.monotonic() + safe_pos(max_dur, 15.0)
+            while time.monotonic() < end:
+                rem = end - time.monotonic()
+                if rem <= 0: break
+                pwm_step(levels[idx], min(random.uniform(h_lo, h_hi), rem))
+                if time.monotonic() >= end: break
+                cands = [i for i in range(len(levels)) if abs(i - idx) >= 2]
+                if not cands: cands = [i for i in range(len(levels)) if i != idx]
+                if not cands: continue
+                nxt = random.choice(cands)
+                if random.uniform(0.0, 100.0) >= rc:
+                    s_dur = min(1.2, end - time.monotonic())
+                    st_t = time.monotonic()
+                    while time.monotonic() - st_t < s_dur:
+                        frac = (time.monotonic() - st_t) / s_dur
+                        cur = levels[idx] + (levels[nxt] - levels[idx]) * (0.5 * (1.0 - math.cos(math.pi * frac)))
+                        pwm_step(cur, min(0.05, s_dur - (time.monotonic() - st_t)))
+                idx = nxt
+    except ZeroDivisionError:
+        run_mode(m, [], [], max_dur=None, u_steps=None, u_rc=None)
+
+try:
+    if mode == "surprise":
+        pool_base = custom_pool if custom_pool else ["stable", "wave", "random", "heartbeat", "escalation", "tremor", "drift"]
+        if custom_steps and "custom" not in pool_base and not custom_pool: pool_base.append("custom")
+        step_dur = safe_pos(timings[0], None) if len(timings) >= 1 else None
+        g_cyc = cycle_override if cycle_override is not None else (safe_pos(timings[1], None) if len(timings) >= 2 else None)
+        is_surp_def = (not custom_pool and not ranges and step_dur is None and g_cyc is None and not custom_steps and rough_chance is None)
+        sw_str = f"every {step_dur:g}s" if step_dur else "1 full cycle each"
+        print(f"Mode: surprise {pool_base} | Switch: {sw_str}{' (DEFAULT)' if is_surp_def else ''} (Ctrl+C to stop)")
+        last_m = None
+        while True:
+            pool = pool_base[:]
+            random.shuffle(pool)
+            if len(pool) > 1 and pool[0] == last_m: pool[0], pool[-1] = pool[-1], pool[0]
+            for m in pool:
+                last_m = m
+                m_rngs, m_tim, m_steps, m_rc = per_mode_cfg.get(m, ([], [], [], None))
+                eff_rngs = m_rngs if m_rngs else ranges
+                eff_tim = m_tim if m_tim else ([g_cyc] if g_cyc is not None else [])
+                eff_steps = m_steps if m_steps else custom_steps
+                eff_rc = m_rc if m_rc is not None else rough_chance
+                print(f"  -> {m} | {describe_mode(m, eff_rngs, eff_tim, eff_steps, eff_rc)}")
+                run_mode(m, eff_rngs, eff_tim, max_dur=step_dur, u_steps=eff_steps, u_rc=eff_rc)
+    else:
+        eff_tim = [cycle_override] if cycle_override is not None else ([custom_tick] if custom_tick is not None else timings)
+        print(f"Mode: {mode} | {describe_mode(mode, ranges, eff_tim, custom_steps, rough_chance)} (Ctrl+C to stop)")
+        while True:
+            run_mode(mode, ranges, eff_tim, max_dur=None, u_steps=custom_steps, u_rc=rough_chance)
+except KeyboardInterrupt:
+    pass
+finally:
+    d.write(ecodes.EV_FF, eid, 0)
+    d.erase_effect(eid)
+EOF
+}
